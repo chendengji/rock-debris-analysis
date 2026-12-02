@@ -1,0 +1,32 @@
+# ===== 虚拟环境 =====
+.venv/
+venv/
+env/
+
+# ===== Python 缓存 =====
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# ===== 用户数据（含公司水印/个人信息，不公开分发）=====
+input/
+data/
+output/
+
+# ===== 临时文件 =====
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+
+# ===== 密钥/令牌（绝对禁止提交）=====
+*.env
+.env
+.env.*
+!*.example
+token*
+*.token
+id_rsa*
+*.pem
+*.key
