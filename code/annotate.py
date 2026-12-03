@@ -98,6 +98,9 @@ MODES = ["calib", "draw", "edit", "split"]
 MODE_LABEL = {"calib": "标定刻度 [C]", "draw": "手绘颗粒 [D]",
               "edit": "编辑颗粒 [E]", "split": "手工分割 [X]"}
 
+# 渲染最大边长：限制高倍缩放下显示图尺寸，避免拖拽卡顿
+MAX_DIM = 2400
+
 class App:
     # ==========================================================================
     #   碎屑颗粒交互式标注工具
@@ -121,6 +124,9 @@ class App:
         self.drag_vertex = None
         self._split_line = None
         self.R = 9
+        # 撤销栈
+        self.undo_stack = []
+        self.undo_limit = 30
 
         # 缩放
         self.zoom = 1.0
@@ -140,7 +146,6 @@ class App:
         self._status()
         self._refresh()
 
-    # ================= 图片 =================
     def _build_panel(self):
         # 画布（带滚动条）
         wrap = tk.Frame(self.root)
@@ -244,13 +249,19 @@ class App:
         self._refresh()
 
     def _compute_base_scale(self):
-        # 适配画布
+        # 适配画布（限制渲染尺寸，防高倍缩放卡顿）
         cw = self.cv.winfo_width() if self.cv.winfo_width() > 100 else 800
         ch = self.cv.winfo_height() if self.cv.winfo_height() > 100 else 750
         self.base_scale = min(cw / self.W, ch / self.H, 1.0)
-        self.disp_scale = self.base_scale * self.zoom
+        self.disp_scale = self._clamped_scale(self.base_scale * self.zoom)
 
-    # ================= 数据 =================
+    def _clamped_scale(self, s):
+        """把缩放比例限制在 MAX_DIM 内，避免渲染超大图卡顿"""
+        max_side = max(self.W, self.H) * s
+        if max_side > MAX_DIM:
+            return MAX_DIM / max(self.W, self.H)
+        return s
+
     def _on_img_change(self, _=None):
         new_stem = self.img_var.get()
         if new_stem and new_stem != self.stem:
@@ -305,14 +316,17 @@ class App:
             f"{self.stem}: 自动识别到 {len(grains)} 颗颗粒\n"
             f"可手动编辑（分割/补画/编辑），最后点「导出全部」")
 
-    # ================= 渲染 =================
 
     # ---------------- 渲染 ----------------
     def _refresh(self):
         from PIL import Image, ImageTk
-        # ① 先缩原图到显示尺寸（单次缩放，避免轮廓二次缩放错位）
+        # ① 先缩原图到显示尺寸（单次缩放；按 (sw,sh) 缓存，拖拽不再重复 resize）
         sw = int(self.W * self.disp_scale); sh = int(self.H * self.disp_scale)
-        img = cv2.resize(self.img, (sw, sh), interpolation=cv2.INTER_AREA)
+        key = (sw, sh)
+        if getattr(self, "_bg_key", None) != key:
+            self._bg = cv2.resize(self.img, (sw, sh), interpolation=cv2.INTER_AREA)
+            self._bg_key = key
+        img = self._bg.copy()
         # ② 在显示图上按 disp_scale 绘制所有叠加层
         # 颗粒
         for g in self.grains:
@@ -355,15 +369,13 @@ class App:
             for p in pts:
                 cv2.circle(img, tuple(map(int, p)), 5, (255, 255, 0), -1)
 
-        # ③ 转 Tk 图
-        buf = io.BytesIO()
-        Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).save(buf, format="PNG")
-        self.tk_img = ImageTk.PhotoImage(Image.open(io.BytesIO(buf.getvalue())))
+        # ③ 直接转 Tk 图（跳过 PNG 编解码往返，大幅提速）
+        self.tk_img = ImageTk.PhotoImage(
+            Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))
         self.cv.delete("photo")
         self.cv.create_image(0, 0, anchor=tk.NW, image=self.tk_img)
         self.cv.config(scrollregion=(0, 0, sw, sh))
 
-    # ================= 交互 =================
 
     # ---------------- 事件处理 ----------------
     def _s(self, ex, ey):
@@ -383,7 +395,7 @@ class App:
         img_x = cur_cx / old_scale
         img_y = cur_cy / old_scale
         self.zoom = new_zoom
-        self.disp_scale = self.base_scale * self.zoom
+        self.disp_scale = self._clamped_scale(self.base_scale * self.zoom)
         self._refresh()
         # 重定位视图：光标处的图像点回到光标位置
         cw = self.W * self.disp_scale
@@ -431,17 +443,36 @@ class App:
                     self._refresh(); self._autosave()   # 边上插顶点 → 自动保存
             return
 
+    def _push_undo(self):
+        """记录当前状态到撤销栈（每个变更操作前调用）"""
+        self.undo_stack.append({
+            "grains": [{"id": g["id"], "poly": [list(p) for p in g["poly"]],
+                         "source": g.get("source", "auto")} for g in self.grains],
+            "calib_ticks": [dict(t) for t in self.calib_ticks],
+            "selected_id": self.selected_id,
+            "cur_pts": list(self.cur_pts),
+        })
+        if len(self.undo_stack) > self.undo_limit:
+            self.undo_stack.pop(0)
+
+    def _undo(self):
+        """撤销上一步（右键）"""
+        if not self.undo_stack:
+            self._status(); return
+        snap = self.undo_stack.pop()
+        self.grains = snap["grains"]
+        self.calib_ticks = snap["calib_ticks"]
+        self.selected_id = snap["selected_id"]
+        self.cur_pts = snap["cur_pts"]
+        self._split_line = None
+        self.drag_vertex = None
+        self._fit_calib()
+        self._refresh(); self._status()
+        self._autosave()   # 撤销后静默保存
+
     def _on_right(self, e):
-        if self.mode == "edit" and self.selected_id is not None:
-            px, py = self._s(e.x, e.y)
-            g = next((g for g in self.grains if g["id"] == self.selected_id), None)
-            if g:
-                vi = self._near_vertex(px, py, g)
-                if vi >= 0:
-                    self._delete_vertex(self.selected_id, vi)
-                    return
-        self.cur_pts = []
-        self._refresh()
+        # 右键 = 撤销上一步操作
+        self._undo()
 
     def _on_drag(self, e):
         if self.mode == "split" and self._split_line is not None:
@@ -466,12 +497,12 @@ class App:
 
     def _on_del(self, e):
         if self.selected_id is not None:
+            self._push_undo()
             self.grains = [g for g in self.grains if g["id"] != self.selected_id]
             self.selected_id = None
             self._refresh()
             self._autosave()   # 删颗粒 → 自动保存
 
-    # ================= 标定 =================
 
     # ---------------- 标定 ----------------
     def _place_calib(self, px, py):
@@ -484,6 +515,7 @@ class App:
                 cm = float(ent.get())
             except ValueError:
                 messagebox.showerror("错误", "请输入数字"); return
+            self._push_undo()
             self.calib_ticks.append({"px": round(px, 1), "py": round(py, 1), "cm": cm})
             win.destroy(); self._fit_calib(); self._refresh()
         ent.bind("<Return>", ok)
@@ -507,12 +539,12 @@ class App:
         if poly[0] == poly[-1]: poly = poly[:-1]
         if len(poly) < 3:
             self.cur_pts = []; self._refresh(); return
+        self._push_undo()
         gid = max([g["id"] for g in self.grains], default=0) + 1
         self.grains.append({"id": gid, "poly": poly, "source": "manual"})
         self.cur_pts = []; self._refresh(); self._status()
         self._autosave()   # 手绘完成 → 自动保存
 
-    # ================= 编辑 =================
 
     # ---------------- 编辑 ----------------
     def _near_vertex(self, px, py, g):
@@ -527,6 +559,7 @@ class App:
             i = self._near_vertex(px, py, g)
             if i >= 0:
                 self.selected_id = g["id"]; self.drag_vertex = (g["id"], i)
+                self._push_undo()   # 拖顶点前记录
                 self._refresh(); return
         for g in reversed(self.grains):
             if self._pip(px, py, np.array(g["poly"], dtype=float)):
@@ -550,6 +583,7 @@ class App:
             d = float(np.hypot(px - (a[0] + t * ab[0]), py - (a[1] + t * ab[1])))
             if d < best_d: best_d, best_i, best_t = d, i, t
         if best_i < 0 or best_d > self.R * 1.5: return False
+        self._push_undo()
         a, b = pts[best_i], pts[(best_i + 1) % n]
         g["poly"].insert(best_i + 1, (int(round(a[0] + best_t*(b[0]-a[0]))),
                                      int(round(a[1] + best_t*(b[1]-a[1])))))
@@ -559,13 +593,16 @@ class App:
         g = next(g for g in self.grains if g["id"] == gid)
         if len(g["poly"]) <= 3:
             if messagebox.askyesno("顶点过少", "只剩 3 个顶点，删除整颗？"):
+                self._push_undo()
                 self.grains = [x for x in self.grains if x["id"] != gid]
                 self.selected_id = None
             return
+        self._push_undo()
         del g["poly"][vi]; self._refresh(); self._autosave()   # 删顶点 → 自动保存
 
     def _insert_vertex(self, gid, vi):
         g = next(g for g in self.grains if g["id"] == gid)
+        self._push_undo()
         a, b = np.array(g["poly"][vi]), np.array(g["poly"][(vi + 1) % len(g["poly"])])
         m = ((a + b) / 2).astype(int)
         g["poly"].insert(vi + 1, (int(m[0]), int(m[1])))
@@ -581,13 +618,13 @@ class App:
             j = i
         return inside
 
-    # ================= 手工分割 =================
     def _set_mode(self, m):
         self.mode = m; self.mode_var.set(m)
         self.cur_pts = []; self._status(); self._refresh()
 
     def clear_grains(self):
         if messagebox.askyesno("确认", "清除全部颗粒？"):
+            self._push_undo()
             self.grains = []; self.selected_id = None
             self._refresh(); self._status()
 
@@ -611,7 +648,11 @@ class App:
         poly = Polygon(g["poly"])
         if not poly.is_valid: poly = poly.buffer(0)
         dx, dy = end[0]-start[0], end[1]-start[1]
-        L = max(abs(dx), abs(dy)); ext = 200
+        L = max(abs(dx), abs(dy))
+        # 延长线自适应颗粒尺寸，确保完全穿过（固定 200 对大颗粒会切不穿）
+        gpoly = np.array(g["poly"])
+        gh = max(float(np.ptp(gpoly[:,0])), float(np.ptp(gpoly[:,1])))
+        ext = max(200.0, gh * 1.5)
         long_line = LineString([
             (start[0] - dx/L*ext if L else 0, start[1] - dy/L*ext if L else 0),
             (end[0] + dx/L*ext if L else 0, end[1] + dy/L*ext if L else 0)])
@@ -622,6 +663,7 @@ class App:
             polys = []
         if len(polys) < 2:
             self._split_line = None; self._refresh(); return
+        self._push_undo()
         new_id = max([x["id"] for x in self.grains]) + 1
         self.grains = [x for x in self.grains if x["id"] != self.selected_id]
         for pi, p in enumerate(polys):
@@ -633,7 +675,6 @@ class App:
         self._status(); self._refresh()
         self._autosave()   # 分割完成 → 自动保存
 
-    # ================= 导出（单按钮） =================
 
     # ---------------- 持久化（自动保存） ----------------
     def save(self, silent=False):
@@ -742,7 +783,6 @@ class App:
         self.save()
         messagebox.showinfo("已导出", "全部导出完成:\n" + "\n".join(paths))
 
-    # ================= 面板 =================
 
     # ---------------- 状态栏 ----------------
     def _status(self):
@@ -754,7 +794,6 @@ class App:
             t += f"  RMS={self.calib_rms:.1f}px"
         self.stat_lbl.config(text=t)
 
-    # ================= 绘制 =================
 
 if __name__ == "__main__":
     App().run()
