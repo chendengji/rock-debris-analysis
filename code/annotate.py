@@ -471,7 +471,16 @@ class App:
         self._autosave()   # 撤销后静默保存
 
     def _on_right(self, e):
-        # 右键 = 撤销上一步操作
+        # 编辑模式：右键顶点 = 删节点；其余 = 撤销
+        if self.mode == "edit" and self.selected_id is not None:
+            px, py = self._s(e.x, e.y)
+            g = next((g for g in self.grains if g["id"] == self.selected_id), None)
+            if g:
+                vi = self._near_vertex(px, py, g)
+                if vi >= 0:
+                    self._delete_vertex(self.selected_id, vi)
+                    return
+        # 其余情况：撤销上一步
         self._undo()
 
     def _on_drag(self, e):
@@ -792,6 +801,14 @@ class App:
         t += f"缩放={self.zoom:.1f}x"
         if self.calib_rms is not None:
             t += f"  RMS={self.calib_rms:.1f}px"
+        # 模式操作提示
+        hint = {
+            "calib": "点击直尺刻度→输入cm值（≥3个拟合）",
+            "draw": "左键逐点画，双击闭合",
+            "edit": "拖顶点移动；双击边/顶点=加节点；右键顶点=删节点；右键空白=撤销",
+            "split": "点击颗粒选中→拖直线→松手分割（每颗都需先点击）",
+        }
+        t += f"\n{hint.get(self.mode,'')}"
         self.stat_lbl.config(text=t)
 
 
