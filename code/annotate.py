@@ -11,9 +11,16 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import cv2, numpy as np, json, csv, os, sys, io, glob
+import queue, threading, contextlib
+import pipeline  # 同目录：批处理自动管线（process_all / process_one）
 from skimage import __version__ as _skv
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if getattr(sys, "frozen", False):
+    # PyInstaller 打包后：ROOT = exe 所在目录（用户放置位置，input/data/output 建在旁边）
+    ROOT = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    # 开发模式：脚本在 code/ 下，ROOT = 项目根
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INPUT_DIR = os.path.join(ROOT, "input")
 DATA_DIR = os.path.join(ROOT, "data")
 OUT_DIR = os.path.join(ROOT, "output")
@@ -204,6 +211,36 @@ class App:
         """窗口关闭：先保存再退出，不丢工作"""
         self._autosave()
         self.root.destroy()
+
+    def _run_pipeline(self):
+        """自动识别：跑管线识别当前图片的颗粒，加载进工具供手动修改"""
+        path = self._img_path()
+        if path is None:
+            messagebox.showwarning("无图片", f"input/ 下找不到 {self.stem} 的图片")
+            return
+        manual = [g for g in self.grains if g.get("source") != "auto"]
+        if self.grains and not messagebox.askyesno(
+                "重新识别",
+                f"当前已有 {len(self.grains)} 颗颗粒（手动 {len(manual)} 颗）。\n"
+                f"重新自动识别会覆盖，继续？"):
+            return
+        self.stat_lbl.config(text=f"⏳ 自动识别中… {self.stem}")
+        self.root.update_idletasks()
+        res = pipeline.process_one(path)
+        if res is None:
+            messagebox.showerror("识别失败", f"无法处理 {self.stem}")
+            self._status()
+            return
+        _, grains, rows = res
+        self.grains = grains
+        self.selected_id = None
+        self.cur_pts = []
+        self._autosave()   # 识别结果立即静默保存
+        self._refresh()
+        self._status()
+        messagebox.showinfo("识别完成",
+            f"{self.stem}: 自动识别到 {len(grains)} 颗颗粒\n"
+            f"可手动编辑（分割/补画/编辑），最后点「导出全部」")
 
     # ================= 渲染 =================
     def _refresh(self):
@@ -660,11 +697,23 @@ class App:
         tk.Label(r, text=help, justify="left").pack(anchor="w", padx=8, pady=4)
 
         ttk.Separator(r, orient="horizontal").pack(fill="x", pady=6)
-        for lab, cmd in [("保存 (Ctrl+S)", self.save),
+        for lab, cmd in [("自动识别 (pipeline)", self._run_pipeline),
                          ("导出全部 (CSV+SVG+PNG)", self.export_all),
                          ("清除全部颗粒", self.clear_grains),
                          ("退出", self._on_close)]:
             tk.Button(r, text=lab, command=cmd).pack(fill="x", padx=8, pady=2)
+
+        # 自动管线（批处理）
+        ttk.Separator(r, orient="horizontal").pack(fill="x", pady=6)
+        tk.Button(r, text="▶ 运行自动管线", command=self.run_pipeline,
+                  bg="#e8f0fe").pack(fill="x", padx=8, pady=2)
+        logf = tk.Frame(r); logf.pack(fill="both", expand=True, padx=8, pady=4)
+        self.log_box = tk.Text(logf, height=8, state="disabled", bg="#f5f5f5",
+                               font=("Consolas", 8), wrap="word")
+        logv = tk.Scrollbar(logf, command=self.log_box.yview)
+        self.log_box.config(yscrollcommand=logv.set)
+        self.log_box.pack(side="left", fill="both", expand=True)
+        logv.pack(side="right", fill="y")
 
         ttk.Separator(r, orient="horizontal").pack(fill="x", pady=6)
         self.stat_lbl = tk.Label(r, text="", fg="#060", wraplength=330)
@@ -685,6 +734,55 @@ class App:
         if messagebox.askyesno("确认", "清除全部颗粒？"):
             self.grains = []; self.selected_id = None
             self._refresh(); self._status()
+
+    # ================= 自动管线（批处理） =================
+    def _log(self, msg):
+        self.log_box.config(state="normal")
+        self.log_box.insert("end", msg)
+        self.log_box.see("end")
+        self.log_box.config(state="disabled")
+
+    def run_pipeline(self):
+        if getattr(self, "_pipe_running", False):
+            return
+        self._pipe_running = True
+        self._log("▶ 运行自动管线（扫描 input/）...\n")
+        q = queue.Queue()
+
+        class _W:
+            def __init__(s, qq): s.qq = qq
+            def write(s, t):
+                if t: s.qq.put(t)
+            def flush(s): pass
+
+        def worker():
+            try:
+                with contextlib.redirect_stdout(_W(q)):
+                    pipeline.process_all()
+                q.put("__DONE__")
+            except Exception as e:
+                q.put("__ERR__ %s" % e)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(100, lambda: self._poll_pipeline(q))
+
+    def _poll_pipeline(self, q):
+        try:
+            while True:
+                m = q.get_nowait()
+                if m == "__DONE__":
+                    self._log("✓ 自动管线完成\n")
+                    self._pipe_running = False
+                    self.img_box["values"] = self._list_images()
+                    return
+                if isinstance(m, str) and m.startswith("__ERR__"):
+                    self._log("✗ " + m[6:] + "\n")
+                    self._pipe_running = False
+                    return
+                self._log(m)
+        except queue.Empty:
+            pass
+        self.root.after(100, lambda: self._poll_pipeline(q))
 
     def run(self):
         self._status()
