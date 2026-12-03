@@ -11,7 +11,6 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import cv2, numpy as np, json, csv, os, sys, io, glob
-import queue, threading, contextlib
 import pipeline  # 同目录：批处理自动管线（process_all / process_one）
 from skimage import __version__ as _skv
 
@@ -99,8 +98,12 @@ MODES = ["calib", "draw", "edit", "split"]
 MODE_LABEL = {"calib": "标定刻度 [C]", "draw": "手绘颗粒 [D]",
               "edit": "编辑颗粒 [E]", "split": "手工分割 [X]"}
 
-
 class App:
+    # ==========================================================================
+    #   碎屑颗粒交互式标注工具
+    # ==========================================================================
+
+    # ---------------- 初始化与界面 ----------------
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("碎屑颗粒标注工具 v3")
@@ -138,6 +141,80 @@ class App:
         self._refresh()
 
     # ================= 图片 =================
+    def _build_panel(self):
+        # 画布（带滚动条）
+        wrap = tk.Frame(self.root)
+        wrap.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.cv = tk.Canvas(wrap, bg="#333", cursor="crosshair",
+                            xscrollincrement=10, yscrollincrement=10)
+        hbar = tk.Scrollbar(wrap, orient=tk.HORIZONTAL, command=self.cv.xview)
+        vbar = tk.Scrollbar(wrap, orient=tk.VERTICAL, command=self.cv.yview)
+        self.cv.config(xscrollcommand=hbar.set, yscrollcommand=vbar.set)
+        self.cv.grid(row=0, column=0, sticky="nsew")
+        vbar.grid(row=0, column=1, sticky="ns")
+        hbar.grid(row=1, column=0, sticky="ew")
+        wrap.grid_rowconfigure(0, weight=1); wrap.grid_columnconfigure(0, weight=1)
+
+        # 右侧面板
+        r = tk.Frame(self.root, width=340)
+        r.pack(side=tk.RIGHT, fill=tk.Y)
+        tk.Label(r, text="碎屑颗粒标注工具 v3", font=("", 11, "bold")).pack(pady=6)
+
+        # 选图
+        tk.Label(r, text="选择图片:").pack(anchor="w", padx=8)
+        self.img_var = tk.StringVar()
+        self.img_box = ttk.Combobox(r, textvariable=self.img_var,
+                                    values=self._list_images() if hasattr(self, '_list_images') else [],
+                                    state="readonly", width=24)
+        self.img_box.pack(fill="x", padx=8, pady=2)
+        self.img_box.bind("<<ComboboxSelected>>", self._on_img_change)
+
+        # 模式
+        tk.Label(r, text="操作模式:").pack(anchor="w", padx=8)
+        self.mode_var = tk.StringVar(value=self.mode)
+        for m in MODES:
+            tk.Radiobutton(r, text=MODE_LABEL[m], value=m, variable=self.mode_var,
+                           command=lambda v=m: self._set_mode(v)).pack(anchor="w", padx=8)
+
+        ttk.Separator(r, orient="horizontal").pack(fill="x", pady=6)
+        help = ("左键=放置点/选择  双击=闭合多边形\n"
+                "右键=取消/删顶点  Delete=删选中\n"
+                "滚轮=缩放  Ctrl+S=保存\n"
+                "X=手工分割粘连颗粒")
+        tk.Label(r, text=help, justify="left").pack(anchor="w", padx=8, pady=4)
+
+        ttk.Separator(r, orient="horizontal").pack(fill="x", pady=6)
+        for lab, cmd in [("自动识别 (pipeline)", self._run_pipeline),
+                         ("导出全部 (CSV+SVG+PNG)", self.export_all),
+                         ("清除全部颗粒", self.clear_grains),
+                         ("退出", self._on_close)]:
+            tk.Button(r, text=lab, command=cmd).pack(fill="x", padx=8, pady=2)
+
+        ttk.Separator(r, orient="horizontal").pack(fill="x", pady=6)
+        self.stat_lbl = tk.Label(r, text="", fg="#060", wraplength=330)
+        self.stat_lbl.pack(fill="x", padx=8)
+
+    def _bind(self):
+        self.cv.bind("<Button-1>", self._on_click)
+        self.cv.bind("<Double-Button-1>", self._on_double)
+        self.cv.bind("<Button-3>", self._on_right)
+        self.cv.bind("<B1-Motion>", self._on_drag)
+        self.cv.bind("<ButtonRelease-1>", self._on_release)
+        self.cv.bind("<MouseWheel>", self._on_wheel)
+        self.root.bind("<Delete>", self._on_del)
+        self.root.bind("<Control-s>", lambda e: self.save())
+        self.root.bind("<Key-c>", lambda e: self._set_mode("calib"))
+        self.root.bind("<Key-d>", lambda e: self._set_mode("draw"))
+        self.root.bind("<Key-e>", lambda e: self._set_mode("edit"))
+        self.root.bind("<Key-x>", lambda e: self._set_mode("split"))
+
+    def run(self):
+        self._status()
+        self.root.mainloop()
+
+
+
+    # ---------------- 图片加载 ----------------
     def _list_images(self):
         return [os.path.splitext(os.path.basename(p))[0]
                 for p in sorted(glob.glob(os.path.join(INPUT_DIR, "*")))
@@ -174,6 +251,15 @@ class App:
         self.disp_scale = self.base_scale * self.zoom
 
     # ================= 数据 =================
+    def _on_img_change(self, _=None):
+        new_stem = self.img_var.get()
+        if new_stem and new_stem != self.stem:
+            self._load_image(new_stem)
+            self._load_data()
+            self._status(); self._refresh()
+
+
+    # ---------------- 数据加载 ----------------
     def _load_data(self):
         gp = os.path.join(DATA_DIR, f"{self.stem}_grains.json")
         if os.path.exists(gp):
@@ -187,31 +273,8 @@ class App:
             if self.calib_ticks:
                 self._fit_calib()
 
-    def save(self, silent=False):
-        calib = {"ticks": self.calib_ticks,
-                 "poly": list(self.calib_poly) if self.calib_poly is not None else [],
-                 "rms_px": self.calib_rms}
-        json.dump(calib, open(os.path.join(DATA_DIR, f"{self.stem}_calibration.json"),
-                  "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-        grains = [{"id": g["id"], "poly": [list(p) for p in g["poly"]],
-                   "source": g.get("source", "manual")} for g in self.grains]
-        json.dump(grains, open(os.path.join(DATA_DIR, f"{self.stem}_grains.json"),
-                  "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-        self._status(); self._refresh()
-        if not silent:
-            messagebox.showinfo("已保存", f"标定 {len(self.calib_ticks)} 个\n"
-                                f"颗粒 {len(self.grains)} 颗\n→ data/{self.stem}_*.json")
 
-    def _autosave(self):
-        """静默保存：每次关键操作后自动调用，防止丢失工作"""
-        try: self.save(silent=True)
-        except Exception: pass
-
-    def _on_close(self):
-        """窗口关闭：先保存再退出，不丢工作"""
-        self._autosave()
-        self.root.destroy()
-
+    # ---------------- 自动识别 ----------------
     def _run_pipeline(self):
         """自动识别：跑管线识别当前图片的颗粒，加载进工具供手动修改"""
         path = self._img_path()
@@ -243,6 +306,8 @@ class App:
             f"可手动编辑（分割/补画/编辑），最后点「导出全部」")
 
     # ================= 渲染 =================
+
+    # ---------------- 渲染 ----------------
     def _refresh(self):
         from PIL import Image, ImageTk
         # ① 先缩原图到显示尺寸（单次缩放，避免轮廓二次缩放错位）
@@ -299,20 +364,8 @@ class App:
         self.cv.config(scrollregion=(0, 0, sw, sh))
 
     # ================= 交互 =================
-    def _bind(self):
-        self.cv.bind("<Button-1>", self._on_click)
-        self.cv.bind("<Double-Button-1>", self._on_double)
-        self.cv.bind("<Button-3>", self._on_right)
-        self.cv.bind("<B1-Motion>", self._on_drag)
-        self.cv.bind("<ButtonRelease-1>", self._on_release)
-        self.cv.bind("<MouseWheel>", self._on_wheel)
-        self.root.bind("<Delete>", self._on_del)
-        self.root.bind("<Control-s>", lambda e: self.save())
-        self.root.bind("<Key-c>", lambda e: self._set_mode("calib"))
-        self.root.bind("<Key-d>", lambda e: self._set_mode("draw"))
-        self.root.bind("<Key-e>", lambda e: self._set_mode("edit"))
-        self.root.bind("<Key-x>", lambda e: self._set_mode("split"))
 
+    # ---------------- 事件处理 ----------------
     def _s(self, ex, ey):
         # canvasx/canvasy 包含滚动偏移 → 正确的显示坐标
         cx = self.cv.canvasx(ex)
@@ -419,6 +472,8 @@ class App:
             self._autosave()   # 删颗粒 → 自动保存
 
     # ================= 标定 =================
+
+    # ---------------- 标定 ----------------
     def _place_calib(self, px, py):
         win = tk.Toplevel(self.root)
         win.title("输入刻度值 (cm)")
@@ -445,16 +500,8 @@ class App:
         self._status()
         self._autosave()   # 标定拟合完成 → 自动保存
 
-    def _status(self):
-        lab = {"calib": "标定", "draw": "绘制", "edit": "编辑", "split": "分割"}
-        t = f"图={self.stem}  模式={lab.get(self.mode,'?')}  "
-        t += f"刻度={len(self.calib_ticks)}  颗粒={len(self.grains)}  "
-        t += f"缩放={self.zoom:.1f}x"
-        if self.calib_rms is not None:
-            t += f"  RMS={self.calib_rms:.1f}px"
-        self.stat_lbl.config(text=t)
 
-    # ================= 绘制 =================
+    # ---------------- 绘制 ----------------
     def _finish_polygon(self):
         poly = [(int(round(x)), int(round(y))) for x, y in self.cur_pts]
         if poly[0] == poly[-1]: poly = poly[:-1]
@@ -466,6 +513,8 @@ class App:
         self._autosave()   # 手绘完成 → 自动保存
 
     # ================= 编辑 =================
+
+    # ---------------- 编辑 ----------------
     def _near_vertex(self, px, py, g):
         pts = np.array(g["poly"], dtype=float)
         for i, (vx, vy) in enumerate(pts):
@@ -533,6 +582,17 @@ class App:
         return inside
 
     # ================= 手工分割 =================
+    def _set_mode(self, m):
+        self.mode = m; self.mode_var.set(m)
+        self.cur_pts = []; self._status(); self._refresh()
+
+    def clear_grains(self):
+        if messagebox.askyesno("确认", "清除全部颗粒？"):
+            self.grains = []; self.selected_id = None
+            self._refresh(); self._status()
+
+
+    # ---------------- 手工分割 ----------------
     def _split_click(self, px, py):
         for g in reversed(self.grains):
             if self._pip(px, py, np.array(g["poly"], dtype=float)):
@@ -574,6 +634,35 @@ class App:
         self._autosave()   # 分割完成 → 自动保存
 
     # ================= 导出（单按钮） =================
+
+    # ---------------- 持久化（自动保存） ----------------
+    def save(self, silent=False):
+        calib = {"ticks": self.calib_ticks,
+                 "poly": list(self.calib_poly) if self.calib_poly is not None else [],
+                 "rms_px": self.calib_rms}
+        json.dump(calib, open(os.path.join(DATA_DIR, f"{self.stem}_calibration.json"),
+                  "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        grains = [{"id": g["id"], "poly": [list(p) for p in g["poly"]],
+                   "source": g.get("source", "manual")} for g in self.grains]
+        json.dump(grains, open(os.path.join(DATA_DIR, f"{self.stem}_grains.json"),
+                  "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        self._status(); self._refresh()
+        if not silent:
+            messagebox.showinfo("已保存", f"标定 {len(self.calib_ticks)} 个\n"
+                                f"颗粒 {len(self.grains)} 颗\n→ data/{self.stem}_*.json")
+
+    def _autosave(self):
+        """静默保存：每次关键操作后自动调用，防止丢失工作"""
+        try: self.save(silent=True)
+        except Exception: pass
+
+    def _on_close(self):
+        """窗口关闭：先保存再退出，不丢工作"""
+        self._autosave()
+        self.root.destroy()
+
+
+    # ---------------- 导出 ----------------
     def export_all(self):
         if not self.grains:
             messagebox.showwarning("无数据", "没有颗粒可导出"); return
@@ -654,140 +743,18 @@ class App:
         messagebox.showinfo("已导出", "全部导出完成:\n" + "\n".join(paths))
 
     # ================= 面板 =================
-    def _build_panel(self):
-        # 画布（带滚动条）
-        wrap = tk.Frame(self.root)
-        wrap.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.cv = tk.Canvas(wrap, bg="#333", cursor="crosshair",
-                            xscrollincrement=10, yscrollincrement=10)
-        hbar = tk.Scrollbar(wrap, orient=tk.HORIZONTAL, command=self.cv.xview)
-        vbar = tk.Scrollbar(wrap, orient=tk.VERTICAL, command=self.cv.yview)
-        self.cv.config(xscrollcommand=hbar.set, yscrollcommand=vbar.set)
-        self.cv.grid(row=0, column=0, sticky="nsew")
-        vbar.grid(row=0, column=1, sticky="ns")
-        hbar.grid(row=1, column=0, sticky="ew")
-        wrap.grid_rowconfigure(0, weight=1); wrap.grid_columnconfigure(0, weight=1)
 
-        # 右侧面板
-        r = tk.Frame(self.root, width=340)
-        r.pack(side=tk.RIGHT, fill=tk.Y)
-        tk.Label(r, text="碎屑颗粒标注工具 v3", font=("", 11, "bold")).pack(pady=6)
+    # ---------------- 状态栏 ----------------
+    def _status(self):
+        lab = {"calib": "标定", "draw": "绘制", "edit": "编辑", "split": "分割"}
+        t = f"图={self.stem}  模式={lab.get(self.mode,'?')}  "
+        t += f"刻度={len(self.calib_ticks)}  颗粒={len(self.grains)}  "
+        t += f"缩放={self.zoom:.1f}x"
+        if self.calib_rms is not None:
+            t += f"  RMS={self.calib_rms:.1f}px"
+        self.stat_lbl.config(text=t)
 
-        # 选图
-        tk.Label(r, text="选择图片:").pack(anchor="w", padx=8)
-        self.img_var = tk.StringVar()
-        self.img_box = ttk.Combobox(r, textvariable=self.img_var,
-                                    values=self._list_images() if hasattr(self, '_list_images') else [],
-                                    state="readonly", width=24)
-        self.img_box.pack(fill="x", padx=8, pady=2)
-        self.img_box.bind("<<ComboboxSelected>>", self._on_img_change)
-
-        # 模式
-        tk.Label(r, text="操作模式:").pack(anchor="w", padx=8)
-        self.mode_var = tk.StringVar(value=self.mode)
-        for m in MODES:
-            tk.Radiobutton(r, text=MODE_LABEL[m], value=m, variable=self.mode_var,
-                           command=lambda v=m: self._set_mode(v)).pack(anchor="w", padx=8)
-
-        ttk.Separator(r, orient="horizontal").pack(fill="x", pady=6)
-        help = ("左键=放置点/选择  双击=闭合多边形\n"
-                "右键=取消/删顶点  Delete=删选中\n"
-                "滚轮=缩放  Ctrl+S=保存\n"
-                "X=手工分割粘连颗粒")
-        tk.Label(r, text=help, justify="left").pack(anchor="w", padx=8, pady=4)
-
-        ttk.Separator(r, orient="horizontal").pack(fill="x", pady=6)
-        for lab, cmd in [("自动识别 (pipeline)", self._run_pipeline),
-                         ("导出全部 (CSV+SVG+PNG)", self.export_all),
-                         ("清除全部颗粒", self.clear_grains),
-                         ("退出", self._on_close)]:
-            tk.Button(r, text=lab, command=cmd).pack(fill="x", padx=8, pady=2)
-
-        # 自动管线（批处理）
-        ttk.Separator(r, orient="horizontal").pack(fill="x", pady=6)
-        tk.Button(r, text="▶ 运行自动管线", command=self.run_pipeline,
-                  bg="#e8f0fe").pack(fill="x", padx=8, pady=2)
-        logf = tk.Frame(r); logf.pack(fill="both", expand=True, padx=8, pady=4)
-        self.log_box = tk.Text(logf, height=8, state="disabled", bg="#f5f5f5",
-                               font=("Consolas", 8), wrap="word")
-        logv = tk.Scrollbar(logf, command=self.log_box.yview)
-        self.log_box.config(yscrollcommand=logv.set)
-        self.log_box.pack(side="left", fill="both", expand=True)
-        logv.pack(side="right", fill="y")
-
-        ttk.Separator(r, orient="horizontal").pack(fill="x", pady=6)
-        self.stat_lbl = tk.Label(r, text="", fg="#060", wraplength=330)
-        self.stat_lbl.pack(fill="x", padx=8)
-
-    def _on_img_change(self, _=None):
-        new_stem = self.img_var.get()
-        if new_stem and new_stem != self.stem:
-            self._load_image(new_stem)
-            self._load_data()
-            self._status(); self._refresh()
-
-    def _set_mode(self, m):
-        self.mode = m; self.mode_var.set(m)
-        self.cur_pts = []; self._status(); self._refresh()
-
-    def clear_grains(self):
-        if messagebox.askyesno("确认", "清除全部颗粒？"):
-            self.grains = []; self.selected_id = None
-            self._refresh(); self._status()
-
-    # ================= 自动管线（批处理） =================
-    def _log(self, msg):
-        self.log_box.config(state="normal")
-        self.log_box.insert("end", msg)
-        self.log_box.see("end")
-        self.log_box.config(state="disabled")
-
-    def run_pipeline(self):
-        if getattr(self, "_pipe_running", False):
-            return
-        self._pipe_running = True
-        self._log("▶ 运行自动管线（扫描 input/）...\n")
-        q = queue.Queue()
-
-        class _W:
-            def __init__(s, qq): s.qq = qq
-            def write(s, t):
-                if t: s.qq.put(t)
-            def flush(s): pass
-
-        def worker():
-            try:
-                with contextlib.redirect_stdout(_W(q)):
-                    pipeline.process_all()
-                q.put("__DONE__")
-            except Exception as e:
-                q.put("__ERR__ %s" % e)
-
-        threading.Thread(target=worker, daemon=True).start()
-        self.root.after(100, lambda: self._poll_pipeline(q))
-
-    def _poll_pipeline(self, q):
-        try:
-            while True:
-                m = q.get_nowait()
-                if m == "__DONE__":
-                    self._log("✓ 自动管线完成\n")
-                    self._pipe_running = False
-                    self.img_box["values"] = self._list_images()
-                    return
-                if isinstance(m, str) and m.startswith("__ERR__"):
-                    self._log("✗ " + m[6:] + "\n")
-                    self._pipe_running = False
-                    return
-                self._log(m)
-        except queue.Empty:
-            pass
-        self.root.after(100, lambda: self._poll_pipeline(q))
-
-    def run(self):
-        self._status()
-        self.root.mainloop()
-
+    # ================= 绘制 =================
 
 if __name__ == "__main__":
     App().run()
