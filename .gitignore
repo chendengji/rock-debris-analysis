@@ -30,3 +30,8 @@ token*
 id_rsa*
 *.pem
 *.key
+
+# ===== PyInstaller 构建产物 =====
+build/
+dist/
+*.spec
