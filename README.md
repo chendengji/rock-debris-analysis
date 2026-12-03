@@ -155,3 +155,14 @@ input/S25.jpg
 ```
 opencv-python, scikit-image, numpy, scipy, pillow, shapely
 ```
+
+## 打包成 exe（可选）
+
+用 PyInstaller 打成单文件 GUI 程序（无控制台窗口）：
+
+```bash
+.venv\Scripts\python.exe -m PyInstaller grain_annotate.spec --clean --noconfirm
+# 产物: dist\grain_annotate.exe（约 114 MB，含 cv2/skimage/shapely）
+```
+
+**exe 用法**：把 `dist\grain_annotate.exe` 放到任意目录，旁边建 `input/` 放颗粒照片，双击运行即可（首次启动自动创建 `input/` `data/` `output/`）。
