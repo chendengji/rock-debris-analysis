@@ -1,10 +1,6 @@
-# 碎屑颗粒分析 —— 精确锁版（从当前 .venv 实测）
-# 用途：CI / 复现构建时直接 pip install -r requirements.lock.txt
-# 生成时间：2026-12-02，Python 3.12.14，Windows amd64
-
 opencv-python==5.1.0.95
 numpy==2.5.5
 scikit-image==0.26.0
+scipy==1.18.1
 shapely==2.2.0
 pillow==13.0.0
-scipy==1.18.1
