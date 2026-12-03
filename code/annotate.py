@@ -106,6 +106,7 @@ class App:
         self.calib_poly = None
         self.calib_rms = None
         self.cur_pts = []
+        self._draw_clk = 0          # 双击计数（回退多余点用）
         self.selected_id = None
         self.drag_vertex = None
         self._split_line = None
@@ -179,7 +180,7 @@ class App:
             if self.calib_ticks:
                 self._fit_calib()
 
-    def save(self):
+    def save(self, silent=False):
         calib = {"ticks": self.calib_ticks,
                  "poly": list(self.calib_poly) if self.calib_poly is not None else [],
                  "rms_px": self.calib_rms}
@@ -190,8 +191,19 @@ class App:
         json.dump(grains, open(os.path.join(DATA_DIR, f"{self.stem}_grains.json"),
                   "w", encoding="utf-8"), ensure_ascii=False, indent=1)
         self._status(); self._refresh()
-        messagebox.showinfo("已保存", f"标定 {len(self.calib_ticks)} 个\n"
-                            f"颗粒 {len(self.grains)} 颗\n→ data/{self.stem}_*.json")
+        if not silent:
+            messagebox.showinfo("已保存", f"标定 {len(self.calib_ticks)} 个\n"
+                                f"颗粒 {len(self.grains)} 颗\n→ data/{self.stem}_*.json")
+
+    def _autosave(self):
+        """静默保存：每次关键操作后自动调用，防止丢失工作"""
+        try: self.save(silent=True)
+        except Exception: pass
+
+    def _on_close(self):
+        """窗口关闭：先保存再退出，不丢工作"""
+        self._autosave()
+        self.root.destroy()
 
     # ================= 渲染 =================
     def _refresh(self):
@@ -298,6 +310,8 @@ class App:
             self._place_calib(px, py)
         elif self.mode == "draw":
             self.cur_pts.append((px, py))
+            # 记录双击产生的点数（tkinter 双击 = 2 次 Button-1 + 1 次 Double-Button-1）
+            self._draw_clk = getattr(self, "_draw_clk", 0) + 1
             self._refresh()
         elif self.mode == "edit":
             self._pick_grain(px, py)
@@ -306,6 +320,17 @@ class App:
 
     def _on_double(self, e):
         px, py = self._s(e.x, e.y)
+        if self.mode == "draw":
+            # 双击的 2 次 Button-1 各多加了一个点 → 回退，只闭合不加点
+            n = min(getattr(self, "_draw_clk", 0), 2)
+            if n:
+                del self.cur_pts[len(self.cur_pts) - n:]
+            self._draw_clk = 0
+            if len(self.cur_pts) >= 3:
+                self._finish_polygon()
+            else:
+                self.cur_pts = []; self._refresh()
+            return
         if self.mode == "edit":
             hit = self._pick_vertex(px, py)
             if hit:
@@ -313,12 +338,8 @@ class App:
             else:
                 g = next((g for g in self.grains if g["id"] == self.selected_id), None)
                 if g and self._add_vertex_at_edge(px, py, g):
-                    self._refresh()
+                    self._refresh(); self._autosave()   # 边上插顶点 → 自动保存
             return
-        if self.mode == "draw" and len(self.cur_pts) >= 3:
-            if self.cur_pts[0] != (px, py):
-                self.cur_pts.append((px, py))
-            self._finish_polygon()
 
     def _on_right(self, e):
         if self.mode == "edit" and self.selected_id is not None:
@@ -350,12 +371,15 @@ class App:
             self._do_split()
         self.drag_vertex = None
         self._split_line = None
+        # 拖顶点/分割结束 → 自动保存
+        if self.grains: self._autosave()
 
     def _on_del(self, e):
         if self.selected_id is not None:
             self.grains = [g for g in self.grains if g["id"] != self.selected_id]
             self.selected_id = None
             self._refresh()
+            self._autosave()   # 删颗粒 → 自动保存
 
     # ================= 标定 =================
     def _place_calib(self, px, py):
@@ -382,6 +406,7 @@ class App:
         self.calib_poly = np.polyfit(cms, ys, 2)
         self.calib_rms = float(np.sqrt(((np.polyval(self.calib_poly, cms) - ys) ** 2).mean()))
         self._status()
+        self._autosave()   # 标定拟合完成 → 自动保存
 
     def _status(self):
         lab = {"calib": "标定", "draw": "绘制", "edit": "编辑", "split": "分割"}
@@ -401,6 +426,7 @@ class App:
         gid = max([g["id"] for g in self.grains], default=0) + 1
         self.grains.append({"id": gid, "poly": poly, "source": "manual"})
         self.cur_pts = []; self._refresh(); self._status()
+        self._autosave()   # 手绘完成 → 自动保存
 
     # ================= 编辑 =================
     def _near_vertex(self, px, py, g):
@@ -450,14 +476,14 @@ class App:
                 self.grains = [x for x in self.grains if x["id"] != gid]
                 self.selected_id = None
             return
-        del g["poly"][vi]; self._refresh()
+        del g["poly"][vi]; self._refresh(); self._autosave()   # 删顶点 → 自动保存
 
     def _insert_vertex(self, gid, vi):
         g = next(g for g in self.grains if g["id"] == gid)
         a, b = np.array(g["poly"][vi]), np.array(g["poly"][(vi + 1) % len(g["poly"])])
         m = ((a + b) / 2).astype(int)
         g["poly"].insert(vi + 1, (int(m[0]), int(m[1])))
-        self._refresh()
+        self._refresh(); self._autosave()   # 插顶点 → 自动保存
 
     @staticmethod
     def _pip(x, y, poly):
@@ -508,6 +534,7 @@ class App:
                 self.grains.append({"id": new_id + pi, "poly": clean, "source": "split"})
         self._split_line = None; self.selected_id = None
         self._status(); self._refresh()
+        self._autosave()   # 分割完成 → 自动保存
 
     # ================= 导出（单按钮） =================
     def export_all(self):
@@ -636,7 +663,7 @@ class App:
         for lab, cmd in [("保存 (Ctrl+S)", self.save),
                          ("导出全部 (CSV+SVG+PNG)", self.export_all),
                          ("清除全部颗粒", self.clear_grains),
-                         ("退出", self.root.destroy)]:
+                         ("退出", self._on_close)]:
             tk.Button(r, text=lab, command=cmd).pack(fill="x", padx=8, pady=2)
 
         ttk.Separator(r, orient="horizontal").pack(fill="x", pady=6)
