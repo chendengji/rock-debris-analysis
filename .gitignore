@@ -34,4 +34,3 @@ id_rsa*
 # ===== PyInstaller 构建产物 =====
 build/
 dist/
-*.spec
