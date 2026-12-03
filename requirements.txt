@@ -1,0 +1,13 @@
+# 碎屑颗粒分析 —— 运行依赖
+# 实测版本（Python 3.12，Windows amd64），2026-12-02
+# 最小集合：cv2 / numpy / scikit-image / shapely / pillow
+# scipy 由 scikit-image 自动引入，无需手写
+
+opencv-python    >=4.9,<6.0      # cv2 主体（实测 5.1.0；4.x 亦可）
+numpy            >=1.26,<3.0     # 实测 2.5.5
+scikit-image     >=0.23,<0.28    # skimage 分水岭 / 形态学 / 多边形近似
+shapely          >=2.0,<3.0      # annotate.py 的 X 分割用（Polygon + LineString）
+pillow           >=10.0,<14.0    # 图片读写
+
+# 可选：显式锁 scipy（skimage 依赖，实测 1.18.1）
+scipy            >=1.11,<2.0
